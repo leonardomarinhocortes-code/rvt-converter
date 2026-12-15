@@ -1,10 +1,25 @@
 # -*- coding: utf-8 -*-
 """Leitura do stream Partitions/0: cadeia de marcadores + blocos gzip."""
-import struct
+from concurrent.futures import ThreadPoolExecutor
+import os, struct, zlib
 import rfa_io, objeto
 
 PREFIXO = 8      # bytes iniciais do stream, antes do primeiro marcador
 JANELA_MARCADOR = 65536
+_N_THREADS = min(max((os.cpu_count() or 4), 2), 16)
+
+
+def _gunzip_segmento(args):
+    raw, p, tam_gz = args
+    if tam_gz > 18 and p + tam_gz <= len(raw) and raw[p:p + 3] == b"\x1f\x8b\x08":
+        try:
+            x = zlib.decompress(memoryview(raw)[p + 10:p + tam_gz - 8], -15)
+            crc, isz = struct.unpack_from("<II", raw, p + tam_gz - 8)
+            if crc == (zlib.crc32(x) & 0xffffffff) and isz == (len(x) & 0xffffffff):
+                return x, tam_gz
+        except zlib.error:
+            pass
+    return rfa_io.gunzip_em(raw, p)
 
 
 class Item(object):
@@ -16,10 +31,9 @@ class Item(object):
 
 def ler(raw, esq):
     """Lista de itens na ordem do stream."""
-    itens = []
+    itens = []; tarefas = []
     p = PREFIXO
     n = len(raw)
-    num_seg = esq.por_nome["SegmentMarker"].num
     while p < n - 4:
         # marcadores tem poucas centenas de bytes: a janela evita copiar o resto do stream a cada marcador
         L = objeto.Leitor(esq, raw[p:p + JANELA_MARCADOR], adiado=True)
@@ -39,10 +53,27 @@ def ler(raw, esq):
             if tam:
                 extra = raw[p:p + 8]; p += 8    # tipo do segmento + zero (fora do catalogo)
                 itens[-1].extra = extra
-                dados, usados = rfa_io.gunzip_em(raw, p)
-                itens.append(Item("bloco", dados=dados, pos=p, comp=usados, classe=struct.unpack("<I", extra[:4])[0],
-                                  nobj=nobj, desc=desc))
-                p += usados
+                tam_gz = tam - 8
+                if tam_gz > 18 and p + tam_gz <= n and raw[p:p + 3] == b"\x1f\x8b\x08":
+                    tarefas.append((len(itens), p, tam_gz))
+                    itens.append(Item("bloco", dados=None, pos=p, comp=tam_gz,
+                                      classe=struct.unpack("<I", extra[:4])[0], nobj=nobj, desc=desc))
+                    p += tam_gz
+                else:
+                    dados, usados = rfa_io.gunzip_em(raw, p)
+                    itens.append(Item("bloco", dados=dados, pos=p, comp=usados,
+                                      classe=struct.unpack("<I", extra[:4])[0], nobj=nobj, desc=desc))
+                    p += usados
+    if tarefas:
+        entradas = [(raw, pos_g, tg) for _, pos_g, tg in tarefas]
+        if len(entradas) >= 4:
+            with ThreadPoolExecutor(_N_THREADS) as ex:
+                res = list(ex.map(_gunzip_segmento, entradas))
+        else:
+            res = [_gunzip_segmento(a) for a in entradas]
+        for (idx, _, _), (dados, usados) in zip(tarefas, res):
+            itens[idx].dados = dados
+            itens[idx].comp = usados
     return itens, raw[p:]
 
 

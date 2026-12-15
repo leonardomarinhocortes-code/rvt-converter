@@ -74,7 +74,7 @@ def esquemas_es_do_arquivo(S, esq):
     try:
         x = gz1(S["Global/ContentDocuments"])[1]; p = 0
         while p < len(x) - 4:
-            L = objeto.Leitor(esq, x[p:], adiado=True); L.raiz(); p += L.p
+            L = objeto.Leitor(esq, x[p:p + 4096], adiado=True); L.raiz(); p += L.p
             if p >= len(x) - 4:
                 break
             sz = struct.unpack_from("<I", x, p)[0]
@@ -114,20 +114,28 @@ class Conversao(object):
         self.entrada = os.path.abspath(entrada)
         avisar(0.0, "lendo o arquivo")
         self.S = rfa_io.ler_streams(entrada)
-        self.ea = esquema.ler(gz1(self.S["Formats/Latest"])[1])
+        self._gz_cache = {}
+        self.ea = esquema.ler(self._gz1("Formats/Latest")[1])
         self.cat23 = catalogo.catalogo_2023()
-        self.eb = esquema.ler(self.cat23)
+        self.eb = catalogo.esquema_2023()
         self.avisos = {}
         self.docs = []          # regras de cada documento (principal primeiro)
         objeto.ES_ESQUEMAS = esquemas_es_do_arquivo(self.S, self.ea)
 
-    def _grava(self, arv, r):
-        if r is not None:
-            # primeira passada so para descobrir quais elementos saem (a tabela de
-            # elementos e gravada antes das listas que dizem isso)
-            converte.Gravador(self.ea, self.eb, r).raiz(arv)
+    def _gz1(self, nome):
+        res = self._gz_cache.get(nome)
+        if res is None:
+            res = self._gz_cache[nome] = gz1(self.S[nome])
+        return res
+
+    def _grava(self, arv, r, primeiro=converte._NAO_DADO):
+        antes = len(r.removidos) if r is not None else 0
         g = converte.Gravador(self.ea, self.eb, r)
-        out = g.raiz(arv)
+        out = g.raiz(arv, primeiro)
+        if r is not None and len(r.removidos) != antes:
+            # novos elementos removidos: regrava para refletir na tabela gravada antes na mesma arvore
+            g = converte.Gravador(self.ea, self.eb, r)
+            out = g.raiz(arv, primeiro)
         for k, v in g.avisos.items():
             self.avisos[k] = self.avisos.get(k, 0) + v
         return out
@@ -136,33 +144,35 @@ class Conversao(object):
         """Converte um stream que e um objeto so + terminador."""
         L = objeto.Leitor(self.ea, x, adiado=True)
         arv = L.raiz()
-        return self._grava(arv, r) + x[L.p:]
+        return self._grava(arv, r, L.menor_m) + x[L.p:]
 
     # ---- documento principal
     def latest(self):
-        x = gz1(self.S["Global/Latest"])[1]
+        x = self._gz1("Global/Latest")[1]
         r = regras.Regras()
         self.docs.insert(0, r)
-        self.arv_latest = objeto.Leitor(self.ea, x, adiado=True).raiz()
-        return self._grava(self.arv_latest, r) + b"\0\0\0\0"
+        L = objeto.Leitor(self.ea, x, adiado=True)
+        self.arv_latest = L.raiz()
+        return self._grava(self.arv_latest, r, L.menor_m) + b"\0\0\0\0"
 
     # ---- documentos embutidos
     def content_documents(self):
-        x = gz1(self.S["Global/ContentDocuments"])[1]
+        x = self._gz1("Global/ContentDocuments")[1]
         out = bytearray(); p = 0; self.n_embutidos = []; self.chaves = []
         while p < len(x) - 4:
             avisar(0.04 + 0.16 * p / len(x), "famílias carregadas")
-            L = objeto.Leitor(self.ea, x[p:], adiado=True)
+            L = objeto.Leitor(self.ea, x[p:p + 4096], adiado=True)
             marc = L.raiz(); p += L.p
-            out += self._grava(marc, None)
+            out += self._grava(marc, None, L.menor_m)
             if p >= len(x) - 4:
                 break
             self.chaves.append(repr(dict(marc[2][2]).get("m_oContentKey")))
             sz = struct.unpack_from("<I", x, p)[0]
             blob = x[p + 4:p + 4 + sz]
             r = regras.Regras(principal=False); self.docs.append(r)
-            arv = objeto.Leitor(self.ea, blob, adiado=True).raiz()
-            novo = self._grava(arv, r)
+            Lb = objeto.Leitor(self.ea, blob, adiado=True)
+            arv = Lb.raiz()
+            novo = self._grava(arv, r, Lb.menor_m)
             self.n_embutidos.append(r.n_elementos)
             out += struct.pack("<I", len(novo)) + novo + struct.pack("<I", len(novo))
             p += 4 + sz + 4
@@ -287,7 +297,7 @@ class Conversao(object):
                         fora.add(eid); self.avisos["elemento removido (classe %s)" % nome] = self.avisos.get("elemento removido (classe %s)" % nome, 0) + 1
                         continue
                     g = converte.Gravador(self.ea, self.eb, r)
-                    novo = g.raiz(arv) + L.cauda
+                    novo = g.raiz(arv, L.menor_m) + L.cauda
                     for k, v in g.avisos.items():
                         self.avisos[k] = self.avisos.get(k, 0) + v
                     if g.sem_classe:
@@ -358,44 +368,56 @@ class Conversao(object):
         return struct.pack("<H", c.num) + b"".join(struct.pack("<I", v & 0xffffffff) for v in valores)
 
     def monta_particoes(self, nome):
+        from concurrent.futures import ThreadPoolExecutor
         import particao
         prefixo, resto, docs = self.partes[nome]
+        blocos_por_doc = []; todos_dados = []
+        for d in docs:
+            bl_doc = []
+            if d["tipos"]:
+                for cl, regs in d["tipos"].items():
+                    for bits, nobj, dados, desc in particao.monta_blocos(regs, cl, 4):
+                        bl_doc.append((cl, bits, nobj, desc, len(todos_dados)))
+                        todos_dados.append(dados)
+            blocos_por_doc.append(bl_doc)
+        if len(todos_dados) >= 4:
+            with ThreadPoolExecutor(particao._N_THREADS) as ex:
+                gzs = list(ex.map(rfa_io.gzip_revit, todos_dados))
+        else:
+            gzs = [rfa_io.gzip_revit(x) for x in todos_dados]
         out = bytearray(prefixo)
-        num_cm = self.ea.por_nome["ContentMarker"].num
-        for nd, d in enumerate(docs):
+        for d, bl_doc in zip(docs, blocos_por_doc):
             marc = d["marcador"].arv
-            n101 = len(d["tipos"].get(101, []))
             cont = objeto.inteiro_de(dict(marc[2][2])["m_nElementCount"])
             if cont >= 0 and d["tipos"]:
                 # contador desta particao: o original menos os elementos que sairam dela
                 novo_n = cont - d["removidos_aqui"]
                 r = self.docs[d["doc"]] if d["doc"] < len(self.docs) else None
-                if len(self.partes) == 1 and r is not None and r.n_elementos is not None                         and r.n_elementos != novo_n:
+                if len(self.partes) == 1 and r is not None and r.n_elementos is not None and r.n_elementos != novo_n:
                     self.avisos["contador da particao: tabela diz %d, conta deu %d" % (r.n_elementos, novo_n)] = 1
                 campos = [(k, struct.pack("<i", novo_n) if k == "m_nElementCount" else v) for k, v in marc[2][2]]
                 marc = ("raiz", marc[1], ("obj", marc[2][1], campos))
             out += self._grava(marc, None)
             if not d["tipos"]:
                 continue
-            for cl, regs in d["tipos"].items():
-                for bits, nobj, dados, desc in particao.monta_blocos(regs, cl, 4):
-                    gz = rfa_io.gzip_revit(dados)
-                    out += self._marcador("SegmentMarker", (bits, nobj, len(gz) + 8, desc))
-                    out += struct.pack("<II", cl, 0) + gz
-                    out += self._marcador("SegmentCheckback", (len(gz) + 8,))
+            for cl, bits, nobj, desc, idx_gz in bl_doc:
+                gz = gzs[idx_gz]
+                out += self._marcador("SegmentMarker", (bits, nobj, len(gz) + 8, desc))
+                out += struct.pack("<II", cl, 0) + gz
+                out += self._marcador("SegmentCheckback", (len(gz) + 8,))
             out += self._marcador("SegmentMarker", (0, 0, 0, 0))
             if d["assinatura"] is not None:
                 out += self._grava(assinatura_neutra(d["assinatura"].arv), None)
         return bytes(out) + resto
 
     def _com_gzip(self, nome, dados):
-        pre, _, suf = gz1(self.S[nome])
+        pre, _, suf = self._gz1(nome)
         # depois do gzip so ha enchimento: zeros + restos que o Revit deixa antes do codigo de verificacao
         return pre + rfa_io.gzip_revit(dados) + bytes(len(suf))
 
     def basic_file_info(self):
         b = bytearray(self.S["BasicFileInfo"])
-        pre, x, suf = gz1(self.S["Contents"])
+        pre, x, suf = self._gz1("Contents")
         L = objeto.Leitor(self.ea, x, adiado=True); arv = L.raiz()
         build = dict(arv[2][2])["m_softwareVersion"][1].decode("utf-16-le")
         ano = None
@@ -484,22 +506,20 @@ class Conversao(object):
         self.particoes()
         avisar(0.95, "montando o arquivo")
         raiz = self.docs[0]
-        out["Global/ElemTable"] = self._com_gzip("Global/ElemTable", self.objeto_simples(gz1(S["Global/ElemTable"])[1], raiz))
+        out["Global/ElemTable"] = self._com_gzip("Global/ElemTable", self.objeto_simples(self._gz1("Global/ElemTable")[1], raiz))
         raiz.total_elementos = raiz.n_elementos + sum(self.n_embutidos)
         self.contagens = self.contagens_por_particao(raiz.total_elementos)
         out["Global/Latest"] = self._com_gzip("Global/Latest", latest)
         out["Global/ContentDocuments"] = self._com_gzip("Global/ContentDocuments", cdocs)
         for nome in ("Global/History", "Global/PartitionTable"):
-            out[nome] = self._com_gzip(nome, self.objeto_simples(gz1(S[nome])[1], raiz))
+            out[nome] = self._com_gzip(nome, self.objeto_simples(self._gz1(nome)[1], raiz))
         out["Global/DocumentIncrementTable"] = self._com_gzip(
-            "Global/DocumentIncrementTable", self.incrementos(gz1(S["Global/DocumentIncrementTable"])[1], raiz))
-        # Catalogo 2023.0 montado de catalogo_2023.json (catalogo.py), compactado e com codigos gravados por nos.
-        # (Antes ia o stream copiado do _R2023; gerado por nos chegou a dar "dicionario de dados invalido", causado
-        # pelo ultimo bloco com d par, corrigido em rfa_io. Testado de novo no Revit 2024 em 08/12/2026.)
-        out["Formats/Latest"] = self._com_gzip("Formats/Latest", self.cat23)
+            "Global/DocumentIncrementTable", self.incrementos(self._gz1("Global/DocumentIncrementTable")[1], raiz))
+        pre_fmt, _, suf_fmt = self._gz1("Formats/Latest")
+        out["Formats/Latest"] = pre_fmt + catalogo.catalogo_2023_gz() + bytes(len(suf_fmt))
         # Cabecalho de Contents e da miniatura: magic, versao do formato (27 = 2024, 26 = 2023), u32 1, u32 n + n bytes
         # (valor que varia por familia/idioma: 43 na maioria, inclusive nas 2023 nativas) e o resto. So a versao muda.
-        pre, x, suf = gz1(S["Contents"])
+        pre, x, suf = self._gz1("Contents")
         pre = bytearray(pre)
         if pre[:4] != MAGIC_CAB:
             raise ValueError("cabecalho de Contents desconhecido: %s" % bytes(pre[:16]).hex())

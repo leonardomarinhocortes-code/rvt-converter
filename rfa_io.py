@@ -19,12 +19,17 @@ GZ_CAB = bytes.fromhex("1f8b080000000000000b")
 
 
 # ---------------------------------------------------------------- codigo de verificacao
+# Em GF(2)[x], (x^2805 + x^510 + 1)^(2^j) = x^(2805*2^j) + x^(510*2^j) + 1 divide pelo polinomio gerador:
+# reduz ~522 mil bits em ~9 passos em vez de 228.
+_PASSOS_2805 = tuple(((GRAU << j), (510 << j), (1 << (GRAU << j)) - 1) for j in range(7, -1, -1))
+
+
 def _reduz(a):
     """a mod (x^2805 + x^510 + 1) em GF(2)."""
-    mask = (1 << GRAU) - 1
-    while a.bit_length() > GRAU:
-        alto = a >> GRAU
-        a = (a & mask) ^ alto ^ (alto << 510)
+    for g, k, mask in _PASSOS_2805:
+        while a.bit_length() > g:
+            alto = a >> g
+            a = (a & mask) ^ alto ^ (alto << k)
     return a
 
 
@@ -34,8 +39,7 @@ def codigo(bloco):
     # primeiro bit do bloco (bit menos significativo do byte 0) = termo de maior grau
     dr = int.from_bytes(bloco.translate(_REV), "big")
     pr = _reduz(dr << (GRAU + 12))
-    p = int(format(pr, "0%db" % GRAU)[::-1], 2)
-    return (p << 12).to_bytes(REG, "little")
+    return (pr << 7).to_bytes(REG, "big").translate(_REV)
 
 
 # ---- ultimo bloco (parcial)
@@ -89,17 +93,25 @@ def _forma(T, bloco=None):
 
 
 def _reduz_tri(a, n, k):
-    mask = (1 << n) - 1
-    while a.bit_length() > n:
-        alto = a >> n
-        a = (a & mask) ^ alto ^ (alto << k)
+    bl = a.bit_length()
+    if bl <= n:
+        return a
+    j = 0
+    while (n << (j + 1)) < bl:
+        j += 1
+    while j >= 0:
+        g = n << j; kj = k << j; mask = (1 << g) - 1
+        while a.bit_length() > g:
+            alto = a >> g
+            a = (a & mask) ^ alto ^ (alto << kj)
+        j -= 1
     return a
 
 
 def _bloco_final(dados):
     """Dados do ultimo bloco -> bloco completo (dados + zeros + paridade). None se nao cabe num bloco parcial."""
     D = len(dados)
-    for T in range(max(D + 1, FAIXAS[0][0]), PAG):
+    for T in range(max(D + FOLGA_ENCURTADO // 8, FAIXAS[0][0]), PAG):
         f = _forma(T)
         if f is None:
             continue
@@ -171,6 +183,30 @@ def conferir_codigos(raw):
         if not _final_ok(resto):
             ruins += 1
     return n, ruins
+
+
+def conferir_e_tirar_codigos(raw):
+    """Confere a paridade e ja devolve (dados_sem_codigo, n_blocos, n_ruins) numa unica leitura."""
+    n = ruins = 0
+    cheios = len(raw) // PAG
+    out = []
+    for i in range(0, cheios * PAG, PAG):
+        n += 1
+        b = raw[i:i + UTIL]
+        if codigo(b) != raw[i + UTIL:i + PAG]:
+            ruins += 1
+        out.append(b)
+    resto = raw[cheios * PAG:]
+    if resto:
+        n += 1
+        f = _forma(len(resto), resto)
+        if f is None:
+            ruins += 1
+        else:
+            if _reduz_tri(int.from_bytes(resto.translate(_REV), "big"), f[2], f[3]) != 0:
+                ruins += 1
+            out.append(resto[:f[5] // 8])
+    return b"".join(out), n, ruins
 
 
 def por_codigos(dados):

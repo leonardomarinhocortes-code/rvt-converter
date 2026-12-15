@@ -6,8 +6,16 @@ import regras
 
 TAM = objeto.TAM
 _TAM_GET = TAM.get
-_PLANOS = {}    # (classe de destino, classes e campos dos niveis da origem) -> casamento dos campos
+_U16 = struct.Struct("<H").unpack_from
+_I32 = struct.Struct("<i").unpack_from
+_I64 = struct.Struct("<q").unpack_from
+_PACK_H = struct.Struct("<H").pack
+_PACK_I = struct.Struct("<i").pack
+_PACK_U32 = struct.Struct("<I").pack
+_PACK_Q = struct.Struct("<q").pack
+_PLANOS = {}    # (id(e_src), id(e_dst), classe de destino, classes e campos dos niveis da origem) -> casamento
 _POS_BASE = {}  # nomes dos campos de um nivel -> posicao do <base> (-1: nao tem)
+_NAO_DADO = object()
 
 # (classe, campo no destino) -> campo na origem
 RENOMEADOS = {}
@@ -33,12 +41,13 @@ class Gravador(object):
         self.rastro = [] if objeto.RASTRO else None
         self.sem_classe = False
         self.descartados = set()      # numeros de objetos de classe sem equivalente (as referencias viram nulo)
+        self._rapido_1niv = e_src.__dict__.setdefault(("_grav_1niv", id(e_dst)), {})
 
     def aviso(self, chave):
         self.avisos[chave] = self.avisos.get(chave, 0) + 1
 
     def w32(self, v):
-        self.out += struct.pack("<I", v & 0xffffffff)
+        self.out += _PACK_U32(v & 0xffffffff)
 
     # ---- valores
     def padrao(self, t, onde):
@@ -65,35 +74,35 @@ class Gravador(object):
         else:
             self.out += b"\0" * TAM[k]
 
-    def simples(self, v, k, onde):
-        if type(v) is bytes and k != 0x0a and TAM.get(k) == len(v):
+    def simples(self, v, k, onde=""):
+        if type(v) is bytes and k != 0x0a and _TAM_GET(k) == len(v):
             self.out += v; return
         if isinstance(v, tuple) and v[0] == "s":
             if k != 0x08:
                 self.aviso("texto virou %02x em %s" % (k, onde)); self.out += b"\0" * TAM.get(k, 4); return
-            self.w32(len(v[1]) // 2); self.out += v[1]; return
+            self.out += _PACK_U32(len(v[1]) // 2) + v[1]; return
         if isinstance(v, tuple) and v[0] == "int":
             self.out += struct.pack({1: "<b", 2: "<h", 4: "<i", 8: "<q"}[TAM[k]], v[1]); return
         if not isinstance(v, (bytes, bytearray)):
             self.aviso("valor %s onde era simples %02x: %s" % (v[0], k, onde))
             self.out += b"\0" * TAM.get(k, 4); return
-        n = TAM.get(k)
+        n = _TAM_GET(k)
         if k == 0x0a:                         # numero de classe: troca pelo do catalogo de destino
-            num = struct.unpack("<H", v)[0]
+            num = _U16(v, 0)[0]
             alvo = self.d.por_nome.get(self.s.classes[num].nome) if num in self.s.classes else None
             if num and alvo is None:
                 self.aviso("classe sem equivalente (numero): %s" % (self.s.classes[num].nome if num in self.s.classes else num))
                 self.sem_classe = True
-            self.out += struct.pack("<H", alvo.num if alvo else 0)
+            self.out += _PACK_H(alvo.num if alvo else 0)
         elif n == len(v):
             self.out += v
         elif n == 4 and len(v) == 8:          # int64 -> int
-            q = struct.unpack("<q", v)[0]
+            q = _I64(v, 0)[0]
             if not -0x80000000 <= q <= 0xffffffff:
                 self.aviso("id nao cabe em 32 bits: %s" % onde)
-            self.w32(q)
+            self.out += _PACK_U32(q & 0xffffffff)
         elif n == 8 and len(v) == 4:
-            self.out += struct.pack("<q", struct.unpack("<i", v)[0])
+            self.out += _PACK_Q(_I32(v, 0)[0])
         else:
             self.aviso("tamanho %d -> %s em %s" % (len(v), n, onde)); self.out += b"\0" * (n or 0)
 
@@ -211,7 +220,7 @@ class Gravador(object):
         nome = self.s.classes[num].nome
         return self.d.por_nome.get(regras.CLASSES_TROCADAS.get(nome, nome)) is None
 
-    def objeto(self, v, num, onde):
+    def objeto(self, v, num, onde=""):
         c = self.d.classes[num]
         if v and v[0] == "int":
             # inteiro posto por regra onde o destino tem um objeto de um campo so (ex.: ElementId)
@@ -219,9 +228,56 @@ class Gravador(object):
                 self.aviso("inteiro em classe %s" % c.nome); v = None
             else:
                 self.valor(v, c.campos[0][1], onde); return
-        # niveis da origem (classe derivada primeiro, depois as bases): os campos sao casados pelo nome em toda a
-        # cadeia, porque a hierarquia muda entre versoes (ex.: 2025 CompoundStructureLayerCreationCell ganhou a
-        # base CompoundStructureLayerBaseCreationCell no lugar de LayerCreationCell)
+        if self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj":
+            p1 = self._rapido_1niv.get((num, v[1])); cs0 = v[2]
+            if p1 is not None and len(cs0) == p1[0]:
+                tag = p1[3]
+                if tag == 1:
+                    b0 = cs0[0][1]
+                    if type(b0) is bytes:
+                        if len(b0) == 4:
+                            self.out += b0; return
+                        if len(b0) == 8:
+                            q = _I64(b0, 0)[0]
+                            if -0x80000000 <= q <= 0xffffffff:
+                                self.out += _PACK_U32(q & 0xffffffff); return
+                elif tag == 2:
+                    s0 = cs0[0][1]
+                    if type(s0) is tuple and len(s0) == 2 and s0[0] == "s":
+                        self.out += _PACK_U32(len(s0[1]) // 2) + s0[1]; return
+                if p1[4]:
+                    self.aviso(p1[4])
+                r = self.r; campos0 = None
+                for cn, nm, t, _, i, pos, renomeado, troca in p1[1]:
+                    if i is not None:
+                        val = cs0[pos][1]
+                        if renomeado:
+                            fn = regras.ADAPTA.get((cn, nm))
+                            val = fn(val) if fn else self.adapta(val, t)
+                        if troca and r:
+                            val = r.troca(cn, nm, val)
+                        self.cls_atual = cn; self.campo_atual = nm
+                        self.valor(val, t, "")
+                    else:
+                        if campos0 is None:
+                            campos0 = dict(cs0)
+                        self.aviso("campo novo no destino: %s.%s" % (cn, nm))
+                        fn = regras.DERIVADOS_VALOR.get((cn, nm))
+                        val = fn(campos0, self.s) if fn else None
+                        if val is not None:
+                            self.cls_atual = cn; self.campo_atual = nm
+                            self.valor(val, t, "")
+                            continue
+                        fixo = regras.PADROES.get((cn, nm))
+                        if (cn, nm) in regras.DERIVADOS:
+                            fixo = regras.DERIVADOS[(cn, nm)](campos0)
+                        if fixo is not None:
+                            self.out += fixo
+                        else:
+                            self.padrao(t, "")
+                for cn, nm in p1[2]:
+                    self.aviso("campo descartado: %s.%s" % (cn, nm))
+                return
         niveis = []             # (classe da origem, [(campo, valor)], nomes dos campos)
         b = v
         while isinstance(b, tuple) and b and b[0] == "obj":
@@ -234,17 +290,31 @@ class Gravador(object):
             b = cs[pb][1] if pb >= 0 else None
         if v and niveis and niveis[0][0] != c.nome and regras.CLASSES_TROCADAS.get(niveis[0][0]) != c.nome:
             self.aviso("classe %s gravada como %s" % (niveis[0][0], c.nome))
-        # O casamento dos campos so depende das classes e dos nomes dos campos: calculado uma vez por combinacao
-        chave = (num, tuple([(n, ns) for n, _, ns in niveis]))
+        # O casamento dos campos so depende dos catalogos, das classes e dos nomes dos campos
+        chave = (id(self.s), id(self.d), num, tuple([(n, ns) for n, _, ns in niveis]))
         plano = _PLANOS.get(chave)
         if plano is None:
             plano = _PLANOS[chave] = self._plano(c, niveis)
         passos, descartados = plano
+        if (self.rastro is None and type(v) is tuple and len(v) == 3 and v[0] == "obj"
+                and len(niveis) == 1 and not self.s.classes[v[1]].base and (num, v[1]) not in self._rapido_1niv):
+            padrao = tuple(nm for nm, tp in self.s.classes[v[1]].campos if not objeto.nao_gravado(tp))
+            if niveis[0][2] == padrao:
+                av_c = ("classe %s gravada como %s" % (niveis[0][0], c.nome)
+                        if niveis[0][0] != c.nome and regras.CLASSES_TROCADAS.get(niveis[0][0]) != c.nome else None)
+                tag = 0
+                if not av_c and not descartados and len(passos) == 1 and passos[0][4] == 0 and passos[0][5] == 0 and not passos[0][7]:
+                    t0 = passos[0][2][0]
+                    if not (t0 & 0x5000) and (t0 & 0xff) in (0x04, 0x05) and (not passos[0][6] or (passos[0][0], passos[0][1]) not in regras.ADAPTA):
+                        tag = 1
+                    elif (t0 & 0xff) == 0x08 and ((t0 >> 8) & 0x50) != 0x10 and not passos[0][6]:
+                        tag = 2
+                self._rapido_1niv[(num, v[1])] = (len(v[2]), passos, descartados, tag, av_c)
         tem_origem = bool(v)
         rastro = self.rastro; r = self.r
         campos0 = None
         for cn, nm, t, ponto, i, pos, renomeado, troca in passos:
-            o = onde + ponto
+            o = (onde + ponto) if onde else ""
             if rastro is not None:
                 rastro.append((len(self.out), o))
             if i is not None:
@@ -384,28 +454,29 @@ class Gravador(object):
                     ext(v[1])
         return menor
 
-    def raiz(self, arv):
-        out = self._raiz(arv)
+    def raiz(self, arv, primeiro=_NAO_DADO):
+        out = self._raiz(arv, primeiro)
         fantasmas = {m for m in self.ids if m not in self.declarados}
         if fantasmas:
             # referencia a objeto que saiu (campo ou classe sem equivalente) ganhou numero: grava de novo sem ele
             self.__init__(self.s, self.d, self.r)
             self.fantasmas = fantasmas
-            out = self._raiz(arv)
+            out = self._raiz(arv, primeiro)
         return out
 
-    def _raiz(self, arv):
+    def _raiz(self, arv, primeiro=_NAO_DADO):
         _, num, obj = arv
-        self.primeiro = self._menor_numero(obj)
+        self.primeiro = self._menor_numero(obj) if primeiro is _NAO_DADO else primeiro
         alvo = self.d.por_nome[self.s.classes[num].nome]
-        self.out += struct.pack("<H", alvo.num)
-        self.objeto(obj, alvo.num, alvo.nome)
-        while self.fila:
-            corpo, n, onde = self.fila.pop(0)
+        self.out += _PACK_H(alvo.num)
+        self.objeto(obj, alvo.num, alvo.nome if self.rastro is not None else "")
+        fila = self.fila; qi = 0
+        while qi < len(fila):
+            corpo, n, onde = fila[qi]; qi += 1
             if n is None and corpo and corpo[0] == "es":
                 for k, b in corpo[1]:
                     if k == "id":                    # ElementId: 64 -> 32 bits no 2023
-                        b = struct.pack("<i", struct.unpack("<q" if len(b) == 8 else "<i", b)[0])
+                        b = _PACK_I((_I64(b, 0) if len(b) == 8 else _I32(b, 0))[0])
                     self.out += b
                 continue
             self.objeto(corpo, n, onde)

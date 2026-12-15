@@ -143,6 +143,22 @@ def catalogo_2023():
     return _CACHE["2023"]
 
 
+def catalogo_2023_gz():
+    """Catalogo do Revit 2023.0 ja compactado em gzip (evita recompactar a cada arquivo)."""
+    if "2023_gz" not in _CACHE:
+        import rfa_io
+        _CACHE["2023_gz"] = rfa_io.gzip_revit(catalogo_2023())
+    return _CACHE["2023_gz"]
+
+
+def esquema_2023():
+    """esquema.Leitor do catalogo 2023.0 pre-lido em memoria."""
+    if "2023_esq" not in _CACHE:
+        import esquema
+        _CACHE["2023_esq"] = esquema.ler(catalogo_2023())
+    return _CACHE["2023_esq"]
+
+
 def gravar_json(desc, caminho):
     with io.open(caminho, "w", encoding="utf-8", newline="\n") as f:
         f.write(u"{\n\"zeros_no_fim\": %d,\n\"classes\": [\n" % desc["zeros_no_fim"])
