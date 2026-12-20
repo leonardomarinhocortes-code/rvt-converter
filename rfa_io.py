@@ -47,7 +47,8 @@ def codigo(bloco):
 #   d > 65 ("cheio"): a palavra ocupa os primeiros d*(2^m-1) bits; sobram < 8 bits zero no fim
 #                     (o Revit completa os dados com zeros ate encher as trilhas).
 #   d = 65 ("encurtado"): a paridade termina no ultimo bit do bloco.
-TRINOMIO = {3: 2, 4: 1, 5: 2, 6: 1, 7: 1, 9: 4, 11: 2}      # m -> a, com h = x^m + x^a + 1
+TRINOMIO = {3: 2, 4: 1, 5: 2, 6: 1, 7: 1, 9: 4, 11: 2, 2: 1}      # m -> a, com h = x^m + x^a + 1
+# m = 2 (por ultimo, so se nenhum outro dividir): bloco de 25 bytes com 1 byte de dados, d = 65
 # (m = 3 so aparece em blocos < 82 bytes gravados pelo rvtconvert; o gravador nao usa: nao esta em FAIXAS)
 # Faixas de T vistas em ~2.500 familias; os tamanhos entre elas o Revit nunca gera, entao o gravador evita.
 FAIXAS = ((82, 145, 4), (155, 307, 5), (309, 607, 6), (610, 1350, 7), (1357, 5174, 9), (5176, PAG - 1, 11))
