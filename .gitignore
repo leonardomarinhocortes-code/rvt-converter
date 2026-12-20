@@ -26,6 +26,10 @@
 !lote.py
 !comparar.py
 
+!tests/
+tests/*
+!tests/test_otimizacoes.py
+
 !revit_teste/
 revit_teste/*
 !revit_teste/rodar.sh

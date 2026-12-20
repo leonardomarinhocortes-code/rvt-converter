@@ -147,6 +147,23 @@ classes, os objetos e as regras de conversão.
 | `catalogo.py`, `catalogo_2023.json` | Catálogo de classes do Revit 2023.0 descrito em JSON |
 | `conhecidos_2024.json` | O que a API do Revit 2024 conhece (especificações, unidades, categorias) |
 | `comparar.py` | Compara um convertido com uma referência, stream a stream |
+| `tests/test_otimizacoes.py` | Suíte automatizada (`unittest` / `pytest`) de paridade binária e invariantes |
+
+### Otimizações de performance implementadas
+
+Esta versão preserva **100% de paridade binária (stream a stream)** com o formato gerado pelo conversor original, acelerando os pontos críticos medidos via `cProfile`:
+
+1. **Transcodificador binário direto (zero-AST) em `converte.py`**: compila planos de cópia em bloco, conversão `int64 -> int32` em lote (`ElementId`/`Identifier`), vetores fixos/variáveis, matrizes 2D (`GRep`/`Transform`), strings UTF-16 e `Global/ElemTable` direto de `bytes -> bytearray`, sem alocar árvores Python intermediárias (com fallback automático transparente para `Leitor + Gravador` nos objetos com regras especiais de AST).
+2. **Validador estrutural sem alocação (`objeto.validar_raiz`) e conferência em passe único (`rfa_io.conferir_e_tirar_codigos`)**: `lote.verificar` valida paridade GF(2) e integridade de todos os streams/elementos num único passe de leitura e sem construir árvores descartáveis.
+3. **Redução polinomial GF(2) via quadrados de Frobenius (`rfa_io._reduz` / `_reduz_tri`)**: reduz polinômios de ~522 mil bits por $x^{2805} + x^{510} + 1$ em ~9 passos $O(B \log B)$ em vez de 228 divisões $O(B^2)$, com reversão de bits via tabela em C.
+4. **Pipeline paralelo multi-core (`particao.py` / `conversor.py`)**: descompressão e compressão `gzip` paralelas em `ThreadPoolExecutor` (liberando o GIL no `zlib`) e conversão de partições grandes (`>= 25.000` registros) distribuída entre múltiplos núcleos (`ProcessPoolExecutor`) com balanceamento por volume de bytes e proteção automática para `spawn`/PyInstaller no Windows.
+5. **Eliminação de retrabalho e cache binário do catálogo (`catalogo.py`)**: cache binário pré-compactado `.catalogo_2023.bin`, leitura direta do deslocamento fixo de `ElementHeader.m_classDef`, eliminação do segundo passe redundante de `_grava` quando `removidos` não muda, eliminação da varredura extra `_menor_numero` e liberação imediata de árvores em memória para evitar pausas do coletor cíclico (`gc`).
+
+Para rodar os testes automatizados (sem dependências extras além de `requirements.txt`):
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ---
 

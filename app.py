@@ -204,6 +204,8 @@ def principal(args):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     for fluxo in (sys.stdout, sys.stderr):
         if fluxo is not None and hasattr(fluxo, "reconfigure"):
             fluxo.reconfigure(encoding="utf-8", errors="replace")

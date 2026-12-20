@@ -15,23 +15,27 @@ LIMITE_S = 4 * 3600      # projetos 2027 com 500 mil elementos levam ~50 min soz
 def verificar(caminho, progresso=None):
     """Rele o .rfa gerado com o catalogo 2023. Devolve lista de problemas (vazia = ok).
     progresso: f(fracao 0..1) opcional, chamada enquanto os elementos sao relidos."""
-    import rfa_io, esquema, objeto, particao
-    from conversor import gz1
+    import rfa_io, esquema, objeto, particao, catalogo
+    from conversor import gz1, esquemas_es_do_arquivo
     prob = []
     bruto = rfa_io.ler_streams(caminho, bruto=True)
+    S = {}
     for k, v in bruto.items():
         if rfa_io.tem_codigo(k):
-            n, r = rfa_io.conferir_codigos(v)
+            limpo, n, r = rfa_io.conferir_e_tirar_codigos(v)
             if r:
                 prob.append("%s: %d de %d blocos com codigo errado" % (k, r, n))
-    S = rfa_io.ler_streams(caminho)
-    E = esquema.ler(gz1(S["Formats/Latest"])[1])
-    from conversor import esquemas_es_do_arquivo
+            S[k] = limpo
+        else:
+            S[k] = v
+    bruto = None
+    fmt_bytes = gz1(S["Formats/Latest"])[1]
+    E = catalogo.esquema_2023() if fmt_bytes == catalogo.catalogo_2023() else esquema.ler(fmt_bytes)
     objeto.ES_ESQUEMAS = esquemas_es_do_arquivo(S, E)
 
     def um(nome, x):
         try:
-            L = objeto.Leitor(E, x, adiado=True); L.raiz()
+            objeto.validar_raiz(E, x)
         except Exception as e:
             prob.append("%s: %s" % (nome, str(e)[:150]))
 
@@ -41,7 +45,7 @@ def verificar(caminho, progresso=None):
     x = gz1(S["Global/ContentDocuments"])[1]; p = 0; ndoc = 0
     try:
         while p < len(x) - 4:
-            L = objeto.Leitor(E, x[p:], adiado=True); L.raiz(); p += L.p
+            p += objeto.validar_raiz(E, x[p:p + 4096])
             if p >= len(x) - 4:
                 break
             sz = struct.unpack_from("<I", x, p)[0]
@@ -76,7 +80,7 @@ def verificar(caminho, progresso=None):
                     prox = feito + total // 100
                     progresso(min(feito / total, 1.0))
                 try:
-                    objeto.Leitor(E, corpo, adiado=True).raiz()
+                    objeto.validar_raiz(E, corpo)
                 except Exception as e:
                     prob.append("elemento %d (doc %d, tipo %d): %s" % (eid, nd, cl, str(e)[:120]))
     if nreg == 0:
@@ -96,7 +100,7 @@ def um_arquivo(entrada, saida):
         b = S["BasicFileInfo"]
         m = re.search(r"Format: (\d{4})", b.decode("utf-16-le", "ignore") + b[1:].decode("utf-16-le", "ignore"))
         r["versao"] = m.group(1) if m else "?"
-        c = conversor.converter_arquivo(entrada, saida)
+        c = conversor.converter_arquivo(entrada, saida, trabalhadores=1)
         r["avisos"] = c.avisos
     except Exception as e:
         r["etapa"] = "conversao"

@@ -133,14 +133,61 @@ def montar(desc):
 
 
 _CACHE = {}
+CACHE_BIN_2023 = os.path.join(AQUI, ".catalogo_2023.bin")
+
+
+def _carregar_2023():
+    if "2023" in _CACHE:
+        return
+    st = os.stat(JSON_2023)
+    cab = b"RC23" + struct.pack("<QQ", int(st.st_mtime_ns), int(st.st_size))
+    try:
+        with open(CACHE_BIN_2023, "rb") as f:
+            blob = f.read()
+        if len(blob) >= 28 and blob[:20] == cab:
+            n_raw, n_gz = struct.unpack_from("<II", blob, 20)
+            if len(blob) == 28 + n_raw + n_gz:
+                _CACHE["2023"] = blob[28:28 + n_raw]
+                _CACHE["2023_gz"] = blob[28 + n_raw:]
+                return
+    except OSError:
+        pass
+    import rfa_io
+    with io.open(JSON_2023, encoding="utf-8") as f:
+        raw = montar(json.load(f))
+    gz = rfa_io.gzip_revit(raw)
+    _CACHE["2023"] = raw
+    _CACHE["2023_gz"] = gz
+    tmp = "%s.%d.%d.tmp" % (CACHE_BIN_2023, os.getpid(), id(gz))
+    try:
+        with open(tmp, "wb") as f:
+            f.write(cab + struct.pack("<II", len(raw), len(gz)) + raw + gz)
+        os.replace(tmp, CACHE_BIN_2023)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def catalogo_2023():
     """Bytes do catalogo do Revit 2023.0 (build 20211215), montados a partir de catalogo_2023.json."""
-    if "2023" not in _CACHE:
-        with io.open(JSON_2023, encoding="utf-8") as f:
-            _CACHE["2023"] = montar(json.load(f))
+    _carregar_2023()
     return _CACHE["2023"]
+
+
+def catalogo_2023_gz():
+    """Stream gzip do catalogo do Revit 2023.0 ja compactado (evita recompactar a cada arquivo)."""
+    _carregar_2023()
+    return _CACHE["2023_gz"]
+
+
+def esquema_2023():
+    """esquema.Leitor do catalogo do Revit 2023.0 pre-lido em memoria."""
+    if "2023_esq" not in _CACHE:
+        import esquema
+        _CACHE["2023_esq"] = esquema.ler(catalogo_2023())
+    return _CACHE["2023_esq"]
 
 
 def gravar_json(desc, caminho):
